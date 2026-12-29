@@ -16,12 +16,6 @@ export const MODEL_INVOCATION_TIMEOUT = 150000;
 export const TOOL_EXECUTION_TIMEOUT = 15000;
 
 /**
- * Stream timeout (1 minute)
- * Used for streaming operations and real-time data
- */
-export const STREAM_TIMEOUT = 60000;
-
-/**
  * API timeout (10 seconds)
  * Used for general API calls and HTTP requests
  */
@@ -51,7 +45,6 @@ export const RETRY_DELAY_TIMEOUT = 1000;
 export const DEFAULT_TIMEOUTS = {
   modelInvocation: MODEL_INVOCATION_TIMEOUT,
   toolExecution: TOOL_EXECUTION_TIMEOUT,
-  streamTimeout: STREAM_TIMEOUT,
   apiTimeout: API_TIMEOUT,
   batchProcessing: BATCH_PROCESSING_TIMEOUT,
   circuitBreaker: CIRCUIT_BREAKER_TIMEOUT,

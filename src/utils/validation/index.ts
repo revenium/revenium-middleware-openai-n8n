@@ -37,6 +37,26 @@ export function validateApiKey(apiKey: unknown, keyType: string = 'API key'): bo
   return true;
 }
 
+const SENDABLE_API_KEY = /^[!-~]+$/;
+
+export function isSendableApiKey(apiKey: string): boolean {
+  return SENDABLE_API_KEY.test(apiKey.trim());
+}
+
+export function isMalformedApiKey(apiKey: string): boolean {
+  return apiKey.trim() !== '' && !isSendableApiKey(apiKey);
+}
+
+export function requireSendableApiKey(apiKey: string, keyType: string): string {
+  const trimmedKey = apiKey.trim();
+  if (!isSendableApiKey(trimmedKey)) {
+    throw new Error(
+      `Invalid ${keyType}: it is blank, or it contains a line break or another character that cannot be sent. Copy the key again.`
+    );
+  }
+  return trimmedKey;
+}
+
 /**
  * Validates URL format and security
  * @param url - URL to validate

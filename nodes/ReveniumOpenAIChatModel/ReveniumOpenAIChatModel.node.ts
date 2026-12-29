@@ -1,7 +1,11 @@
 import type { CallbackManagerForLLMRun } from '@langchain/core/callbacks/manager';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ChatResult, ChatGenerationChunk } from '@langchain/core/outputs';
-import { ChatOpenAI, type ChatOpenAICallOptions } from '@langchain/openai';
+import {
+  ChatOpenAI,
+  convertCompletionsMessageToBaseMessage,
+  type ChatOpenAICallOptions,
+} from '@langchain/openai';
 import {
   type INodeType,
   type INodeTypeDescription,
@@ -22,6 +26,7 @@ import OpenAI from 'openai';
 import type {
   ReveniumOpenAICredentials,
   OpenAIUsage,
+  OpenAIFinishReason,
   N8nNodeOptions,
   UsageMetadata,
   SubscriberInfo,
@@ -32,7 +37,10 @@ import {
   validateCredentials,
   createReveniumError,
   getErrorDetails,
+  getErrorSummary,
   getTimeoutConfig,
+  getFinishReason,
+  getStopReason,
   validateSecureUrl,
   validateModelName,
   validateTimeout,
@@ -43,9 +51,16 @@ import {
   hasTokenUsage,
   extractPrompts,
   shouldCapturePrompts,
-  getMaxPromptSize,
 } from '../../src/utils/index.js';
 import { logger } from '../../src/utils/logger.js';
+import { isSendableApiKey } from '../../src/utils/validation/index.js';
+import {
+  fetchAndKeepAnswer,
+  keepAnswers,
+  type OpenAIAnswer,
+  type PendingAnswer,
+} from '../../src/utils/openai-answers.js';
+import { discardResponseBody } from '../../src/utils/response-body.js';
 import { buildReveniumUrl } from '../../src/utils/url-builder.js';
 
 function isReasoningModel(modelName: string): boolean {
@@ -70,8 +85,84 @@ function isReasoningModel(modelName: string): boolean {
   return reasoningModels.some(model => modelName.startsWith(model));
 }
 
+function numberOrDefault(value: number | undefined, fallback: number): number {
+  return value === 0 ? 0 : value || fallback;
+}
+
+function inputWithoutCacheWrite(
+  inputTokens: number,
+  cacheWriteTokens: number
+): number {
+  if (!cacheWriteTokens) return inputTokens;
+  if (cacheWriteTokens > inputTokens) {
+    logger.warning(
+      'OpenAI cache write tokens (%d) exceed input tokens (%d), recording input unchanged',
+      cacheWriteTokens,
+      inputTokens
+    );
+    return inputTokens;
+  }
+  return inputTokens - cacheWriteTokens;
+}
+
+function twelveHourCacheWrite(
+  usage: unknown,
+  cacheWriteTokens: number
+): number | undefined {
+  if (!cacheWriteTokens || !hasTokenUsage(usage)) return undefined;
+  const tokens =
+    usage.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens;
+  const isPartOfWrite =
+    tokens !== undefined &&
+    Number.isInteger(tokens) &&
+    tokens >= 0 &&
+    tokens <= cacheWriteTokens;
+  return isPartOfWrite ? tokens : undefined;
+}
+
+function reportsUsage({ generations, llmOutput }: ChatResult): boolean {
+  const message = generations[0]?.message;
+  if (hasUsageMetadata(message) && message.usage_metadata.total_tokens) {
+    return true;
+  }
+  const reportedCounts =
+    message?.response_metadata.usage ?? llmOutput?.estimatedTokenUsage ?? {};
+  return Object.values(reportedCounts).some(count => count != null);
+}
+
+function cutOffResult({ completion }: OpenAIAnswer): ChatResult | undefined {
+  const choice = completion.choices?.find(({ finish_reason }) =>
+    ['length', 'content_filter'].includes(finish_reason)
+  );
+  if (!choice) return undefined;
+  const message = convertCompletionsMessageToBaseMessage({
+    message: choice.message ?? { role: 'assistant' },
+    rawResponse: completion,
+  });
+  return {
+    generations: [
+      {
+        text: '',
+        message,
+        generationInfo: { finish_reason: choice.finish_reason },
+      },
+    ],
+  };
+}
+
+interface StreamedResponseMetadata {
+  id?: string | undefined;
+  model_name?: string | undefined;
+  system_fingerprint?: string | undefined;
+  finish_reason?: OpenAIFinishReason | undefined;
+}
+
+const UNSENDABLE_KEY_WARNING =
+  'Usage is not being recorded: the Revenium API key is blank, or it contains a line break or another character that cannot be sent. Copy the key again.';
+
 class ReveniumTrackedChatOpenAI extends ChatOpenAI {
   private reveniumCredentials: ReveniumOpenAICredentials;
+  private keepsOpenAIErrorStatus = false;
 
   constructor(
     config: Record<string, unknown>,
@@ -79,6 +170,18 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
   ) {
     super(config);
     this.reveniumCredentials = reveniumCredentials;
+  }
+
+  withConfig(
+    config: Partial<ChatOpenAICallOptions>
+  ): ReveniumTrackedChatOpenAI {
+    const copy = new ReveniumTrackedChatOpenAI(
+      { ...this.fields },
+      this.reveniumCredentials
+    );
+    copy.defaultOptions = this._combineCallOptions(config);
+    copy.keepsOpenAIErrorStatus = true;
+    return copy;
   }
 
   /**
@@ -120,11 +223,6 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       messageKeys: message ? Object.keys(message) : [],
       messageId: (message as { id?: string })?.id,
     });
-
-    // Log the actual response metadata structure for debugging
-    if (responseMetadata) {
-      logger.debug('Response metadata structure: %O', responseMetadata);
-    }
   }
 
   /**
@@ -170,7 +268,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     responseMetadata: Record<string, unknown>,
     usageMetadata: unknown,
     duration: number,
-    options?: ChatOpenAICallOptions
+    options: ChatOpenAICallOptions,
+    receivedAt: number,
+    retryNumber: number,
+    keptAnswer?: PendingAnswer
   ): Promise<void> {
     try {
       await this.trackUsageWithRevenium(
@@ -181,7 +282,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         duration,
         false,
         undefined,
-        options
+        options,
+        receivedAt,
+        retryNumber,
+        keptAnswer
       );
     } catch (error: unknown) {
       const errorDetails = getErrorDetails(error);
@@ -195,13 +299,72 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     runManager?: CallbackManagerForLLMRun
   ): Promise<ChatResult> {
     const startTime = Date.now();
+    const answers: PendingAnswer[] = [];
+    let result: ChatResult;
 
-    // Call the original _generate method
-    const result = await super._generate(messages, options, runManager);
+    try {
+      result = await keepAnswers(answers, () =>
+        super._generate(messages, options, runManager)
+      );
+    } catch (error) {
+      void this.trackCutOffAnswers(messages, answers, options);
+      throw error;
+    }
 
     const endTime = Date.now();
-    const duration = endTime - startTime;
+    const answersBeforeResult = answers.slice(0, -1);
+    void this.trackCutOffAnswers(messages, answersBeforeResult, options);
+    this.trackResult(
+      messages,
+      result,
+      endTime - startTime,
+      options,
+      endTime,
+      answersBeforeResult.length,
+      answers[answers.length - 1]
+    );
 
+    return result;
+  }
+
+  private async trackCutOffAnswers(
+    messages: BaseMessage[],
+    answers: PendingAnswer[],
+    options: ChatOpenAICallOptions
+  ): Promise<void> {
+    try {
+      const settledAnswers = await Promise.all(answers);
+      for (const [retryNumber, answer] of settledAnswers.entries()) {
+        const result = answer && cutOffResult(answer);
+        if (result) {
+          const { duration, receivedAt } = answer;
+          this.trackResult(
+            messages,
+            result,
+            duration,
+            options,
+            receivedAt,
+            retryNumber
+          );
+        }
+      }
+    } catch (error: unknown) {
+      logger.warning(
+        'Error extracting metadata for Revenium tracking: %s',
+        getErrorDetails(error).message
+      );
+    }
+  }
+
+  private trackResult(
+    messages: BaseMessage[],
+    result: ChatResult,
+    duration: number,
+    options: ChatOpenAICallOptions,
+    receivedAt: number,
+    retryNumber: number,
+    keptAnswer?: PendingAnswer
+  ): void {
     logger.info('Revenium Chat Model - intercepting _generate call');
 
     // Extract metadata for Revenium tracking
@@ -217,6 +380,11 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       this.logResultStructure(result, generation, message, responseMetadata);
 
       if (responseMetadata) {
+        if (!reportsUsage(result)) {
+          logger.warning('Revenium tracking skipped - no usage found');
+          return;
+        }
+
         // Try to find usage data from any available location
         const usageMetadata = this.findUsageData(
           responseMetadata,
@@ -231,7 +399,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
           responseMetadata,
           usageMetadata,
           duration,
-          options
+          options,
+          receivedAt,
+          retryNumber,
+          keptAnswer
         );
       } else {
         logger.warning('No response metadata found for Revenium tracking');
@@ -243,26 +414,6 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         errorDetails.message
       );
     }
-
-    return result;
-  }
-
-  /**
-   * Setup stream timeout and abort controller
-   */
-  private setupStreamTimeout(options: ChatOpenAICallOptions): {
-    abortController: AbortController;
-    timeoutId: NodeJS.Timeout;
-    streamTimeout: number;
-  } {
-    const abortController = new AbortController();
-    const timeouts = getTimeoutConfig();
-    const streamTimeout = (options.timeout as number) || timeouts.streamTimeout;
-    const timeoutId = setTimeout(() => {
-      abortController.abort();
-    }, streamTimeout);
-
-    return { abortController, timeoutId, streamTimeout };
   }
 
   /**
@@ -282,36 +433,37 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
    * Extract response metadata from chunk
    */
   private extractResponseMetadata(
-    chunk: unknown
-  ): Record<string, unknown> | null {
-    if (
-      chunk &&
-      typeof chunk === 'object' &&
-      'generationInfo' in chunk &&
-      chunk.generationInfo &&
-      typeof chunk.generationInfo === 'object' &&
-      'response_metadata' in chunk.generationInfo
-    ) {
-      return chunk.generationInfo.response_metadata as Record<string, unknown>;
-    }
-    return null;
+    { message, generationInfo }: ChatGenerationChunk,
+    previous: StreamedResponseMetadata
+  ): StreamedResponseMetadata {
+    const responseMetadata: StreamedResponseMetadata =
+      message.response_metadata;
+
+    return {
+      id: previous.id ?? message.id,
+      model_name:
+        generationInfo?.model_name ??
+        responseMetadata.model_name ??
+        previous.model_name,
+      system_fingerprint:
+        generationInfo?.system_fingerprint ?? previous.system_fingerprint,
+      finish_reason:
+        getFinishReason({ ...generationInfo, ...message.response_metadata }) ??
+        previous.finish_reason,
+    };
   }
 
   /**
    * Extract usage metadata from chunk
    */
-  private extractUsageMetadata(chunk: unknown): OpenAIUsage | null {
-    if (
-      chunk &&
-      typeof chunk === 'object' &&
-      'generationInfo' in chunk &&
-      chunk.generationInfo &&
-      typeof chunk.generationInfo === 'object' &&
-      'usage_metadata' in chunk.generationInfo
-    ) {
-      return chunk.generationInfo.usage_metadata as OpenAIUsage;
+  private extractUsageMetadata({
+    message,
+  }: ChatGenerationChunk): Record<string, unknown> | null {
+    const reportedUsage = message.response_metadata.usage;
+    if (!reportedUsage || !hasUsageMetadata(message)) {
+      return null;
     }
-    return null;
+    return { ...reportedUsage, ...message.usage_metadata };
   }
 
   /**
@@ -321,15 +473,14 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     chunk: ChatGenerationChunk,
     startTime: number,
     firstTokenTime: number | null,
-    lastResponseMetadata: Record<string, unknown> | null,
-    accumulatedUsage: OpenAIUsage | null
+    lastResponseMetadata: StreamedResponseMetadata,
+    accumulatedUsage: Record<string, unknown> | null
   ): {
     updatedFirstTokenTime: number | null;
-    updatedResponseMetadata: Record<string, unknown> | null;
-    updatedUsage: OpenAIUsage | null;
+    updatedResponseMetadata: StreamedResponseMetadata;
+    updatedUsage: Record<string, unknown> | null;
   } {
     let updatedFirstTokenTime = firstTokenTime;
-    let updatedResponseMetadata = lastResponseMetadata;
     let updatedUsage = accumulatedUsage;
 
     // Record first token time
@@ -342,10 +493,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     }
 
     // Extract metadata from streaming chunks
-    const responseMetadata = this.extractResponseMetadata(chunk);
-    if (responseMetadata) {
-      updatedResponseMetadata = responseMetadata;
-    }
+    const updatedResponseMetadata = this.extractResponseMetadata(
+      chunk,
+      lastResponseMetadata
+    );
 
     // Look for usage data
     const usageMetadata = this.extractUsageMetadata(chunk);
@@ -365,16 +516,16 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
    */
   private async trackStreamingUsage(
     messages: BaseMessage[],
-    lastResponseMetadata: Record<string, unknown> | null,
-    accumulatedUsage: OpenAIUsage | null,
+    lastResponseMetadata: StreamedResponseMetadata,
+    accumulatedUsage: Record<string, unknown> | null,
     startTime: number,
     firstTokenTime: number | null,
     chunkCount: number,
     accumulatedContent: string,
     options?: ChatOpenAICallOptions
   ): Promise<void> {
-    if (!lastResponseMetadata || !this.reveniumCredentials) {
-      logger.warning('Streaming Revenium tracking skipped - no metadata found');
+    if (!accumulatedUsage || !this.reveniumCredentials) {
+      logger.warning('Streaming Revenium tracking skipped - no usage found');
       return;
     }
 
@@ -385,9 +536,7 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       : duration;
 
     logger.debug(
-      'Streaming Revenium tracking - final metadata extraction: hasResponseMetadata=%s, hasUsageMetadata=%s, duration=%d, timeToFirstToken=%d, chunkCount=%d',
-      !!lastResponseMetadata,
-      !!accumulatedUsage,
+      'Streaming Revenium tracking - final metadata extraction: duration=%d, timeToFirstToken=%d, chunkCount=%d',
       duration,
       timeToFirstToken,
       chunkCount
@@ -399,6 +548,7 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         {
           text: accumulatedContent,
           message: {
+            id: lastResponseMetadata.id,
             content: accumulatedContent,
             response_metadata: lastResponseMetadata,
             usage_metadata: accumulatedUsage,
@@ -411,8 +561,8 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       await this.trackUsageWithRevenium(
         messages,
         fakeResult,
-        lastResponseMetadata,
-        accumulatedUsage || {},
+        { ...lastResponseMetadata },
+        accumulatedUsage,
         duration,
         true, // isStreamed
         timeToFirstToken,
@@ -427,10 +577,9 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       // Log additional context in development
       if (process.env.NODE_ENV === 'development') {
         logger.debug(
-          'Streaming tracking error context: chunkCount=%d, duration=%d, hasMetadata=%s',
+          'Streaming tracking error context: chunkCount=%d, duration=%d',
           chunkCount,
-          duration,
-          !!lastResponseMetadata
+          duration
         );
       }
     }
@@ -447,56 +596,25 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
 
     const startTime = Date.now();
     let firstTokenTime: number | null = null;
-    let accumulatedUsage: OpenAIUsage | null = null;
-    let lastResponseMetadata: Record<string, unknown> | null = null;
+    let accumulatedUsage: Record<string, unknown> | null = null;
+    let lastResponseMetadata: StreamedResponseMetadata = {};
     let accumulatedContent = '';
+    let chunkCount = 0;
 
     // Pre-compute prompt capture settings (avoid repeated calls in loop)
     const captureEnabled = shouldCapturePrompts(
       this.reveniumCredentials.usageMetadata
     );
-    const maxPromptSize = captureEnabled
-      ? getMaxPromptSize(this.reveniumCredentials.usageMetadata)
-      : 0;
-
-    // Setup timeout and abort controller
-    const { abortController, timeoutId, streamTimeout } =
-      this.setupStreamTimeout(options);
-    const { signal } = abortController;
 
     try {
-      // Call the original streaming method with abort signal
+      // Call the original streaming method
       const streamGenerator = super._streamResponseChunks(
         messages,
         options,
         runManager
       );
 
-      let chunkCount = 0;
-      let lastChunkTime = Date.now();
-
       for await (const chunk of streamGenerator) {
-        // Check if stream was aborted
-        if (signal.aborted) {
-          throw createReveniumError(
-            'Stream aborted',
-            undefined,
-            'STREAM_ABORTED'
-          );
-        }
-
-        // Check for stream timeout
-        const currentTime = Date.now();
-        if (currentTime - lastChunkTime > streamTimeout) {
-          abortController.abort();
-          throw createReveniumError(
-            'Stream timeout exceeded',
-            undefined,
-            'STREAM_TIMEOUT'
-          );
-        }
-        lastChunkTime = currentTime;
-
         chunkCount++;
 
         // Process chunk and update tracking data
@@ -515,10 +633,7 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
 
         // Accumulate content for prompt capture
         if (chunk.text && captureEnabled) {
-          const remaining = maxPromptSize - accumulatedContent.length;
-          if (remaining > 0) {
-            accumulatedContent += chunk.text.slice(0, remaining);
-          }
+          accumulatedContent += chunk.text;
         }
 
         // Yield the chunk unchanged
@@ -526,26 +641,16 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       }
 
       logger.info(`Streaming completed: ${chunkCount} chunks processed`);
-
-      // Track usage after streaming is complete
-      await this.trackStreamingUsage(
-        messages,
-        lastResponseMetadata,
-        accumulatedUsage,
-        startTime,
-        firstTokenTime,
-        chunkCount,
-        accumulatedContent,
-        options
-      );
     } catch (error) {
       const errorDetails = getErrorDetails(error);
       logger.error(
-        'Revenium Chat Model - streaming error: %s',
-        errorDetails.message
+        'Revenium Chat Model - streaming error: %O',
+        getErrorSummary(error)
       );
-      // Re-throw with proper error context
-      if (error instanceof Error && error.name === 'ReveniumError') {
+      if (
+        this.keepsOpenAIErrorStatus ||
+        (error instanceof Error && error.name === 'ReveniumError')
+      ) {
         throw error;
       }
       throw createReveniumError(
@@ -554,11 +659,16 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         'STREAMING_ERROR'
       );
     } finally {
-      // Cleanup resources
-      clearTimeout(timeoutId);
-      if (!signal.aborted) {
-        abortController.abort();
-      }
+      void this.trackStreamingUsage(
+        messages,
+        lastResponseMetadata,
+        accumulatedUsage,
+        startTime,
+        firstTokenTime,
+        chunkCount,
+        accumulatedContent,
+        this._combineCallOptions(options)
+      );
     }
   }
 
@@ -689,7 +799,7 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     usage: unknown;
     requestId: string;
     modelName: string;
-    finishReason: string;
+    finishReason: OpenAIFinishReason;
   } | null {
     const generation = result.generations?.[0];
     const message = generation?.message;
@@ -701,7 +811,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       ? message.id
       : `generated-${Date.now()}`;
     const modelName = (responseMetadata.model_name as string) || this.model;
-    const finishReason = (responseMetadata.finish_reason as string) || 'stop';
+    const finishReason = getFinishReason({
+      ...generation?.generationInfo,
+      ...responseMetadata,
+    });
 
     // Debug logging for usage data extraction
     logger.debug('Usage data extraction in trackUsageWithRevenium: %O', {
@@ -718,33 +831,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       logger.warning(
         'No usage data found in any location - skipping Revenium tracking'
       );
-      logger.debug(
-        'Available data for debugging: responseMetadata=%O, usageMetadata=%O',
-        responseMetadata,
-        usageMetadata
-      );
       return null;
     }
 
     return { usage, requestId, modelName, finishReason };
-  }
-
-  /**
-   * Map OpenAI finish reason to Revenium stop reason
-   */
-  private mapFinishReasonToStopReason(finishReason: string): string {
-    switch (finishReason) {
-      case 'stop':
-        return 'END';
-      case 'length':
-        return 'MAX_TOKENS';
-      case 'content_filter':
-        return 'CONTENT_FILTER';
-      case 'tool_calls':
-        return 'TOOL_CALLS';
-      default:
-        return 'END';
-    }
   }
 
   /**
@@ -796,6 +886,20 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       0;
 
     return { reasoningTokenCount, cacheReadTokenCount };
+  }
+
+  private extractCacheCreationTokenCount(usage: unknown): number {
+    if (!hasTokenUsage(usage)) {
+      return 0;
+    }
+
+    const cacheWriteTokens =
+      usage.prompt_tokens_details?.cache_write_tokens ||
+      usage.input_token_details?.cache_creation;
+
+    return typeof cacheWriteTokens === 'number' && cacheWriteTokens > 0
+      ? cacheWriteTokens
+      : 0;
   }
 
   /**
@@ -853,11 +957,13 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     audioOutputTokens: number;
     acceptedPredictionTokens: number;
     rejectedPredictionTokens: number;
+    cacheCreationTokenCount: number;
   } {
     const basicCounts = this.extractBasicTokenCounts(usage);
     const advancedCounts = this.extractAdvancedTokenCounts(usage);
     const audioCounts = this.extractAudioTokenCounts(usage);
     const predictionCounts = this.extractPredictionTokenCounts(usage);
+    const cacheCreationTokenCount = this.extractCacheCreationTokenCount(usage);
 
     logger.debug(
       'Extracted token counts: input=%d, output=%d, total=%d, reasoning=%d, cached=%d',
@@ -873,6 +979,11 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       ...advancedCounts,
       ...audioCounts,
       ...predictionCounts,
+      inputTokenCount: inputWithoutCacheWrite(
+        basicCounts.inputTokenCount,
+        cacheCreationTokenCount
+      ),
+      cacheCreationTokenCount,
     };
   }
 
@@ -929,16 +1040,18 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
   private async sendToReveniumAPI(
     payload: Record<string, unknown>
   ): Promise<void> {
+    if (!isSendableApiKey(this.reveniumCredentials.reveniumApiKey)) {
+      logger.warning(UNSENDABLE_KEY_WARNING);
+      return;
+    }
     const reveniumUrl = buildReveniumUrl(
       this.reveniumCredentials.reveniumBaseUrl,
       '/ai/completions'
     );
     logger.debug(
-      'Revenium API call details: url=%s, apiKeyPrefix=%s, baseUrl=%s',
+      'Revenium API call details: url=%s, apiKey=%s, baseUrl=%s',
       reveniumUrl,
-      this.reveniumCredentials.reveniumApiKey
-        ? this.reveniumCredentials.reveniumApiKey.substring(0, 8) + '...'
-        : 'MISSING',
+      this.reveniumCredentials.reveniumApiKey ? 'set' : 'MISSING',
       this.reveniumCredentials.reveniumBaseUrl
     );
 
@@ -952,26 +1065,17 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
       },
       body: JSON.stringify(payload),
     });
+    await discardResponseBody(response);
 
     if (!response.ok) {
-      const responseText = await response.text();
-      logger.error(
-        'Revenium API error: status=%d, statusText=%s, body=%s',
-        response.status,
-        response.statusText,
-        responseText
-      );
-      throw new Error(
-        `Revenium API error: ${response.status} ${response.statusText} - ${responseText}`
-      );
+      logger.error('Revenium API error: status=%d', response.status);
+      throw new Error(`Revenium API error: ${response.status}`);
     }
 
-    const responseBody = await response.text();
     logger.info(
-      'Revenium tracking successful: requestId=%s, tokens=%d, response=%s',
+      'Revenium tracking successful: requestId=%s, tokens=%d',
       payload.transactionId,
-      payload.totalTokenCount,
-      responseBody
+      payload.totalTokenCount
     );
   }
 
@@ -983,7 +1087,10 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
     duration: number,
     isStreamed: boolean = false,
     timeToFirstToken?: number,
-    options?: ChatOpenAICallOptions
+    options?: ChatOpenAICallOptions,
+    receivedAt: number = Date.now(),
+    retryNumber?: number,
+    keptAnswer?: PendingAnswer
   ): Promise<void> {
     try {
       // Extract basic tracking data
@@ -998,8 +1105,7 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
 
       const { usage, requestId, modelName, finishReason } = trackingData;
 
-      // Map finish reason to stop reason
-      const stopReason = this.mapFinishReasonToStopReason(finishReason);
+      const stopReason = getStopReason(finishReason);
 
       // Extract token counts
       const tokenCounts = this.extractTokenCounts(usage);
@@ -1009,14 +1115,14 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         this.reveniumCredentials.usageMetadata
       );
       if (subscriber) {
-        logger.debug('Built subscriber object: %O', subscriber);
+        logger.debug('Built subscriber object with fields: %O', Object.keys(subscriber));
       } else {
         logger.debug('No subscriber metadata provided');
       }
 
       // Build timestamps
-      const now = new Date().toISOString();
-      const requestTime = new Date(Date.now() - duration).toISOString();
+      const now = new Date(receivedAt).toISOString();
+      const requestTime = new Date(receivedAt - duration).toISOString();
 
       // Build user metadata
       const userMetadata = this.buildUserMetadata();
@@ -1057,14 +1163,19 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         isStreamed: isStreamed,
         operationType: 'CHAT',
         ...tokenCounts,
-        cacheCreationTokenCount: 0, // Not provided by OpenAI
         model: modelName,
         transactionId: requestId,
+        retryNumber,
         responseTime: now,
         requestDuration: Math.round(duration),
         provider: 'OpenAI',
         requestTime: requestTime,
-        completionStartTime: now,
+        completionStartTime:
+          timeToFirstToken === undefined
+            ? now
+            : new Date(
+                Date.parse(requestTime) + timeToFirstToken
+              ).toISOString(),
         timeToFirstToken: timeToFirstToken || Math.round(duration),
         // Enhanced metadata
         systemFingerprint: responseMetadata.system_fingerprint,
@@ -1095,8 +1206,23 @@ class ReveniumTrackedChatOpenAI extends ChatOpenAI {
         reveniumPayload.isStreamed
       );
 
+      const { cacheCreationTokenCount } = tokenCounts;
+      const usageWithSplit =
+        cacheCreationTokenCount > 0 && keptAnswer
+          ? (await keptAnswer)?.completion?.usage
+          : usage;
+      const cacheCreation12hTokenCount = twelveHourCacheWrite(
+        usageWithSplit,
+        cacheCreationTokenCount
+      );
+
       // Send to Revenium API
-      await this.sendToReveniumAPI(reveniumPayload);
+      await this.sendToReveniumAPI({
+        ...reveniumPayload,
+        ...(cacheCreation12hTokenCount !== undefined && {
+          cacheCreation12hTokenCount,
+        }),
+      });
     } catch (error) {
       const errorDetails = getErrorDetails(error);
       logger.warning('Revenium tracking failed: %s', errorDetails.message);
@@ -1250,7 +1376,7 @@ export class ReveniumOpenAIChatModel implements INodeType {
             name: 'timeout',
             default: 60000,
             description:
-              'Maximum amount of time a request is allowed to take in milliseconds',
+              'Maximum time in milliseconds for each attempt to get a reply from OpenAI. For streamed replies, it covers only the wait for the reply to start.',
             type: 'number',
           },
           {
@@ -1827,18 +1953,19 @@ export class ReveniumOpenAIChatModel implements INodeType {
       apiKey: credentials.openaiApiKey,
       modelName,
       maxTokens: options.maxTokens || -1,
-      topP: options.topP || 1,
+      topP: numberOrDefault(options.topP, 1),
       frequencyPenalty: options.frequencyPenalty || 0,
       presencePenalty: options.presencePenalty || 0,
       timeout: options.timeout || 60000,
-      maxRetries: options.maxRetries || 2,
+      maxRetries: numberOrDefault(options.maxRetries, 2),
       configuration: {
         baseURL,
+        fetch: fetchAndKeepAnswer,
       },
     };
 
     if (!isReasoning) {
-      chatModelConfig.temperature = options.temperature || 0.7;
+      chatModelConfig.temperature = numberOrDefault(options.temperature, 0.7);
     }
 
     const chatModel = new ReveniumTrackedChatOpenAI(chatModelConfig, {

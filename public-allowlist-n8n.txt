@@ -3,8 +3,12 @@ nodes/
 credentials/
 
 package.json
+package-lock.json
 tsconfig.json
-gulpfile.js
+gulpfile.cjs
+eslint.config.mjs
+scripts/check-package-loads.cjs
+.github/workflows/publish.yml
 
 .env.example
 .gitignore

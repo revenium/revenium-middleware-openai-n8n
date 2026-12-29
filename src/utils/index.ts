@@ -14,7 +14,6 @@ import {
 import {
   MODEL_INVOCATION_TIMEOUT,
   TOOL_EXECUTION_TIMEOUT,
-  STREAM_TIMEOUT,
   API_TIMEOUT,
   getTimeoutFromEnv,
 } from '../constants/timeouts.js';
@@ -34,6 +33,11 @@ import type {
 } from '../types/index.js';
 
 import { logger } from './logger.js';
+import { discardResponseBody, readJsonBody } from './response-body.js';
+import {
+  isMalformedApiKey,
+  requireSendableApiKey,
+} from './validation/index.js';
 
 export {
   extractPrompts,
@@ -49,7 +53,6 @@ export {
 export interface TimeoutConfig {
   modelInvocation: number;
   toolExecution: number;
-  streamTimeout: number;
   apiTimeout: number;
 }
 
@@ -66,7 +69,6 @@ export function getTimeoutConfig(): TimeoutConfig {
       'REVENIUM_TOOL_TIMEOUT',
       TOOL_EXECUTION_TIMEOUT
     ),
-    streamTimeout: getTimeoutFromEnv('REVENIUM_STREAM_TIMEOUT', STREAM_TIMEOUT),
     apiTimeout: getTimeoutFromEnv('REVENIUM_API_TIMEOUT', API_TIMEOUT),
   };
 }
@@ -217,7 +219,7 @@ async function processBatchGroup(requests: BatchedRequest[]): Promise<void> {
         item.request.transactionId,
         error instanceof Error ? error.message : String(error)
       );
-      logger.debug('Full batch error details: %O', error);
+      logger.debug('Full batch error details: %O', getErrorDetails(error));
       item.reject(error);
     }
   });
@@ -540,9 +542,39 @@ export function validateTimeout(
   return true;
 }
 
+const INCOMPLETE_FINISH_REASONS: Record<string, OpenAIFinishReason> = {
+  max_output_tokens: 'length',
+  content_filter: 'content_filter',
+};
+
+const CALLER_RUN_TOOL_OUTPUT_TYPES = ['function_call', 'custom_tool_call'];
+
+interface OpenAIReplyEnding {
+  finish_reason?: OpenAIFinishReason;
+  status?: string;
+  incomplete_details?: { reason?: string } | null;
+  output?: unknown;
+}
+
+export function getFinishReason(
+  replyMetadata: Record<string, unknown>
+): OpenAIFinishReason {
+  const { finish_reason, status, incomplete_details, output } =
+    replyMetadata as OpenAIReplyEnding;
+
+  if (finish_reason && finish_reason !== status) return finish_reason;
+  if (status === 'incomplete') {
+    return INCOMPLETE_FINISH_REASONS[incomplete_details?.reason ?? ''] ?? null;
+  }
+  const asksForTool =
+    status === 'completed' &&
+    Array.isArray(output) &&
+    output.some(item => CALLER_RUN_TOOL_OUTPUT_TYPES.includes(item?.type));
+  return asksForTool ? 'tool_calls' : null;
+}
+
 /**
  * Map OpenAI finish reasons to Revenium stop reasons
- * Matches Python implementation
  */
 export function getStopReason(
   openaiFinishReason?: OpenAIFinishReason
@@ -551,7 +583,6 @@ export function getStopReason(
     stop: 'END',
     function_call: 'END_SEQUENCE',
     tool_calls: 'END_SEQUENCE',
-    timeout: 'TIMEOUT',
     length: 'TOKEN_LIMIT',
     content_filter: 'ERROR',
   };
@@ -673,7 +704,7 @@ function buildCompletionRequest(
 ): CreateCompletionRequest {
   const subscriber = buildSubscriberObject(usageMetadata);
   if (subscriber) {
-    logger.debug('Built subscriber object: %O', subscriber);
+    logger.debug('Built subscriber object with fields: %O', Object.keys(subscriber));
   } else {
     logger.debug('No subscriber metadata provided');
   }
@@ -775,7 +806,7 @@ async function executeMeteringRequest(
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       logger.warning('Error making direct metering call: %s', errorMessage);
-      logger.debug('Full error details: %O', error);
+      logger.debug('Full error details: %O', getErrorDetails(error));
     }
   } else {
     // Add request to batch queue for processing
@@ -789,7 +820,7 @@ async function executeMeteringRequest(
         'Error queuing metering call for batch processing: %s',
         errorMessage
       );
-      logger.debug('Full error details: %O', error);
+      logger.debug('Full error details: %O', getErrorDetails(error));
     }
   }
 }
@@ -846,8 +877,13 @@ export async function logTokenUsage(
 
   // Log the arguments at debug level (matching Python)
   logger.debug(
-    'Calling /meter/v2/ai/completions with args: %O',
-    completionRequest
+    'Calling /meter/v2/ai/completions: requestId=%s, model=%s, tokens=%d, duration=%d, stopReason=%s, isStreamed=%s',
+    completionRequest.transactionId,
+    completionRequest.model,
+    completionRequest.totalTokenCount,
+    completionRequest.requestDuration,
+    completionRequest.stopReason,
+    completionRequest.isStreamed
   );
 
   // Execute the metering request
@@ -868,7 +904,7 @@ function getSecureHeaders(apiKey: string): Record<string, string> {
     'Content-Type': 'application/json',
     Accept: 'application/json',
     'User-Agent': 'n8n-revenium-middleware/1.0.0',
-    'x-api-key': apiKey, // Revenium expects lowercase
+    'x-api-key': requireSendableApiKey(apiKey, 'Revenium API key'), // Revenium expects lowercase
     'X-Correlation-ID': correlationId,
     'X-Request-ID': correlationId,
     'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -885,7 +921,7 @@ function getSecureHeaders(apiKey: string): Record<string, string> {
 function validateResponseHeaders(response: Response): void {
   const contentType = response.headers.get('content-type');
   if (!contentType || !contentType.includes('application/json')) {
-    logger.warning('Unexpected content type in response: %s', contentType);
+    logger.warning('Unexpected content type in response');
   }
 
   // Check for security headers in response
@@ -1172,11 +1208,18 @@ export function hasTokenUsage(obj: unknown): obj is {
   };
   prompt_tokens_details?: {
     cached_tokens?: number;
+    cache_write_tokens?: number;
     audio_tokens?: number;
   };
   input_token_details?: {
     cache_read?: number;
+    cache_creation?: number;
     audio?: number;
+  };
+  input_tokens_details?: {
+    cache_write_tokens_details?: {
+      ttl_12h_tokens?: number;
+    };
   };
 } {
   return typeof obj === 'object' && obj !== null;
@@ -1211,29 +1254,22 @@ export async function createCompletion(
   validateResponseHeaders(response);
 
   // Log response status for debugging
-  logger.debug(
-    'Revenium API response status: %d %s',
-    response.status,
-    response.statusText
-  );
+  logger.debug('Revenium API response status: %d', response.status);
 
   if (!response.ok) {
-    const errorText = await response.text();
-    const sanitizedError =
-      errorText.length > 500 ? `${errorText.substring(0, 500)}...` : errorText;
-
-    logger.error('Revenium API error %d: %s', response.status, sanitizedError);
-    throw new Error(`Revenium API error ${response.status}: ${sanitizedError}`);
+    await discardResponseBody(response);
+    logger.error('Revenium API error %d', response.status);
+    throw new Error(`Revenium API error ${response.status}`);
   }
 
   // Validate response size
-  const contentLength = response.headers.get('content-length');
-  if (contentLength && parseInt(contentLength) > 1024 * 1024) {
+  const contentLength = parseInt(response.headers.get('content-length') ?? '0');
+  if (contentLength > 1024 * 1024) {
     // 1MB limit
-    logger.warning('Large response payload: %s bytes', contentLength);
+    logger.warning('Large response payload: %d bytes', contentLength);
   }
 
-  const result = (await response.json()) as CreateCompletionResponse;
+  const result = (await readJsonBody(response)) as CreateCompletionResponse;
 
   // Basic response validation
   if (!result || typeof result !== 'object') {
@@ -1350,7 +1386,9 @@ export function validateCredentials(
       'Invalid credentials: reveniumApiKey is required and must be a string'
     );
   }
-  validateApiKey(creds.reveniumApiKey, 'Revenium API key');
+  if (!isMalformedApiKey(creds.reveniumApiKey)) {
+    validateApiKey(creds.reveniumApiKey, 'Revenium API key');
+  }
 
   // Validate Revenium base URL (required)
   if (!creds.reveniumBaseUrl || typeof creds.reveniumBaseUrl !== 'string') {
@@ -1378,7 +1416,11 @@ export function validateCredentials(
     );
   }
 
-  return creds as unknown as ReveniumOpenAICredentials;
+  return {
+    ...creds,
+    openaiApiKey: requireSendableApiKey(creds.openaiApiKey, 'OpenAI API key'),
+    reveniumApiKey: creds.reveniumApiKey.trim(),
+  } as unknown as ReveniumOpenAICredentials;
 }
 
 /**
@@ -1420,6 +1462,8 @@ export function getErrorMessage(error: unknown): string {
   }
   return 'Unknown error occurred';
 }
+
+export { getErrorSummary } from './error-handling/index.js';
 
 /**
  * Safely extracts error details for logging
