@@ -22,7 +22,9 @@ import {
   buildSubscriberObject,
 } from '../../utils/index.js';
 import { logger } from '../../utils/logger.js';
+import { discardResponseBody, readJsonBody } from '../../utils/response-body.js';
 import { buildReveniumUrl } from '../../utils/url-builder.js';
+import { requireSendableApiKey } from '../../utils/validation/index.js';
 import {
   setConfig as setSummaryPrinterConfig,
   printUsageSummary,
@@ -56,10 +58,13 @@ export class ReveniumService {
   private config: ReveniumServiceConfig;
 
   constructor(config: ReveniumServiceConfig) {
-    this.config = config;
+    this.config = {
+      ...config,
+      apiKey: requireSendableApiKey(config.apiKey, 'Revenium API key'),
+    };
 
     setSummaryPrinterConfig({
-      reveniumApiKey: config.apiKey,
+      reveniumApiKey: this.config.apiKey,
       reveniumBaseUrl: config.baseUrl,
       teamId: config.teamId,
       printSummary: config.printSummary,
@@ -104,11 +109,6 @@ export class ReveniumService {
       if (!usage) {
         logger.warning(
           'No usage data found in any location - skipping Revenium tracking'
-        );
-        logger.debug(
-          'Available data for debugging: responseMetadata=%O, usageMetadata=%O',
-          responseMetadata,
-          usageMetadata
         );
         throw new Error('No usage data available for tracking');
       }
@@ -297,11 +297,9 @@ export class ReveniumService {
 
     // Debug credentials and URL construction
     logger.debug(
-      'Revenium API call details: url=%s, apiKeyPrefix=%s, baseUrl=%s',
+      'Revenium API call details: url=%s, apiKey=%s, baseUrl=%s',
       url,
-      this.config.apiKey
-        ? this.config.apiKey.substring(0, 8) + '...'
-        : 'MISSING',
+      this.config.apiKey ? 'set' : 'MISSING',
       this.config.baseUrl
     );
 
@@ -317,17 +315,17 @@ export class ReveniumService {
     });
 
     if (!response.ok) {
-      const errorText = await response.text().catch(() => 'Unknown error');
+      await discardResponseBody(response);
       throw createReveniumError(
-        `Revenium API error: ${response.status} ${response.statusText} - ${errorText}`,
+        `Revenium API error: ${response.status}`,
         undefined,
         'API_ERROR',
         response.status
       );
     }
 
-    const result = (await response.json()) as CreateCompletionResponse;
-    logger.debug('Revenium tracking successful: responseId=%s', result.id);
+    const result = (await readJsonBody(response)) as CreateCompletionResponse;
+    logger.debug('Revenium tracking successful: requestId=%s', payload.transactionId);
 
     return result;
   }

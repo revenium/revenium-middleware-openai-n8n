@@ -10,6 +10,7 @@
  */
 import { CreateCompletionRequest } from '../types/index.js';
 import { logger } from './logger.js';
+import { readJsonBody } from './response-body.js';
 
 type SummaryFormat = 'human' | 'json';
 
@@ -152,7 +153,7 @@ async function fetchCompletionMetrics(
         return null;
       }
 
-      const data = (await response.json()) as CompletionsApiResponse;
+      const data = (await readJsonBody(response)) as CompletionsApiResponse;
       const completions = data._embedded?.aICompletionMetricResourceList;
 
       if (completions && completions.length > 0) {
